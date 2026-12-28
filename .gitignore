@@ -1,5 +1,6 @@
 .env
 data/*
 !data/darts.csv
+!data/checkout_success.csv
 .venv/
 __pycache__/
