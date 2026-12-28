@@ -8,6 +8,7 @@ Column notes:
   score_left          score remaining when the player came to the board
   checkout_available  0 for bogey numbers, which cannot be finished in 3 darts
   visits, finished    visits started on this score, and how many won the leg
+  visit_pct           share of all visits that started on 170 or less
   success_pct         finished / visits, blank if there were no visits
 """
 import csv
@@ -41,12 +42,14 @@ def main():
         sys.exit(f"{DARTS} not found; run build_csv.py first")
     visits, finished = count_visits()
     scores = range(2, max(CHECKOUTS[3]) + 1)
+    total = sum(visits[s] for s in scores)
     with OUT.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["score_left", "checkout_available", "visits", "finished", "success_pct"])
+        writer.writerow(["score_left", "checkout_available", "visits", "visit_pct", "finished", "success_pct"])
         for s in scores:
             pct = round(100 * finished[s] / visits[s], 1) if visits[s] else ""
-            writer.writerow([s, int(s in CHECKOUTS[3]), visits[s], finished[s], pct])
+            writer.writerow([s, int(s in CHECKOUTS[3]), visits[s],
+                             round(100 * visits[s] / total, 2), finished[s], pct])
     for name, group in (("checkout available", [s for s in scores if s in CHECKOUTS[3]]),
                         ("bogey numbers", [s for s in scores if s not in CHECKOUTS[3]])):
         print(f"{name}: {sum(visits[s] for s in group)} visits, "
