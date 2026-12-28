@@ -1,0 +1,202 @@
+"""Build data/darts.csv, one row per dart, from the match files in data/raw/.
+
+  python3 build_csv.py
+
+Uses only files already on disk (no API requests). Each match is replayed from
+501 and checked against the feed's own scores; disagreements are printed.
+
+Column notes:
+  segment, multiplier  bullseye is 25 x 2, outer bull 25 x 1, no score 0 x 0
+  score                segment x multiplier, even if the visit was then bust
+  is_bust              this dart bust the visit
+  visit_bust           any dart in this visit bust, so none of its score counted
+  remaining, sets_*, legs_*   state before the dart, from the thrower's side
+"""
+import csv
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+RAW = Path(os.environ.get("DARTS_RAW_DIR", ROOT / "data" / "raw"))
+OUT = ROOT / "data" / "darts.csv"
+START = 501
+OTHER = {"home": "away", "away": "home"}
+
+COLUMNS = """match_id start_time round best_of_sets
+player_id player opponent threw_first_in_leg
+set_no leg_no visit_no dart_in_visit
+time segment multiplier score is_checkout_attempt is_bust visit_bust
+remaining opponent_remaining sets_for sets_against legs_for legs_against
+won_leg won_set won_match""".split()
+
+
+def replay(match):
+    """Return (rows, problems) for one match."""
+    event, status = match["sport_event"], match["sport_event_status"]
+    timeline = match["timeline"]
+    players = {c["qualifier"]: c for c in event["competitors"]}
+    winner = next((s for s, c in players.items() if c["id"] == status.get("winner_id")), None)
+    info = next((e for e in timeline if e["type"] == "match_info"), {})
+    rows, problems = [], []
+
+    sets, legs = {"home": 0, "away": 0}, {"home": 0, "away": 0}
+    set_no, set_scores = 1, []
+    left = {"home": START, "away": START}
+    set_rows, leg_rows, visit = [], [], []
+    visits = {"home": 0, "away": 0}
+    first = None
+
+    def problem(e, text):
+        problems.append(f"set {set_no} leg {sum(legs.values()) + 1} at {e['time']}: {text}")
+
+    def end_visit():
+        bust = any(r["is_bust"] for r in visit)
+        if visit:
+            side = visit[0]["_side"]
+            if bust:
+                left[side] = visit[0]["remaining"]
+            for r in visit:
+                r["visit_bust"] = int(bust)
+        visit.clear()
+
+    for e in timeline:
+        kind = e["type"]
+        if kind == "dart":
+            side, other = e["competitor"], OTHER[e["competitor"]]
+            if visit and visit[0]["_side"] != side:
+                problem(e, "player changed without a score update")
+                end_visit()
+            if not visit:
+                visits[side] += 1
+            first = first or side
+            segment, multiplier = e["dart_score"], e["dart_score_multiplier"]
+            if segment == 50:
+                segment, multiplier = 25, 2
+            row = {
+                "_side": side,
+                "match_id": event["id"],
+                "start_time": event["start_time"],
+                "round": event["sport_event_context"]["round"].get("name", ""),
+                "best_of_sets": info.get("best_of_sets", ""),
+                "player_id": players[side]["id"],
+                "player": players[side]["name"],
+                "opponent": players[other]["name"],
+                "threw_first_in_leg": int(side == first),
+                "set_no": set_no,
+                "leg_no": sum(legs.values()) + 1,
+                "visit_no": visits[side],
+                "dart_in_visit": len(visit) + 1,
+                "time": e["time"],
+                "segment": segment,
+                "multiplier": multiplier,
+                "score": segment * multiplier,
+                "is_checkout_attempt": int(e["is_checkout_attempt"]),
+                "is_bust": int(e["is_bust"]),
+                "remaining": left[side],
+                "opponent_remaining": left[other],
+                "sets_for": sets[side],
+                "sets_against": sets[other],
+                "legs_for": legs[side],
+                "legs_against": legs[other],
+                "won_set": 0,
+                "won_match": int(side == winner),
+            }
+            left[side] -= row["score"]
+            for group in (rows, set_rows, leg_rows, visit):
+                group.append(row)
+        elif kind == "score_change":
+            if len(visit) != 3 and not any(r["is_bust"] for r in visit):
+                problem(e, f"visit has {len(visit)} darts")
+            end_visit()
+            feed = {"home": e["home_score"], "away": e["away_score"]}
+            if left != feed:
+                problem(e, f"replay has {left}, feed has {feed}")
+                left = feed  # trust the feed, so one error does not spread
+        elif kind == "period_score":  # a leg was won
+            won = e["competitor"]
+            end_visit()
+            if left[won] != 0 or leg_rows[-1]["_side"] != won or leg_rows[-1]["multiplier"] != 2:
+                problem(e, f"leg did not end on a double to zero ({left[won]} left)")
+            for r in leg_rows:
+                r["won_leg"] = int(r["_side"] == won)
+            legs[won] += 1
+            if legs != {"home": e["home_score"], "away": e["away_score"]}:
+                problem(e, f"replay has legs {legs}, feed has {e['home_score']}-{e['away_score']}")
+            left = {"home": START, "away": START}
+            visits = {"home": 0, "away": 0}
+            leg_rows, first = [], None
+        elif kind == "leg_score_change":  # a set was won
+            won = e["competitor"]
+            for r in set_rows:
+                r["won_set"] = int(r["_side"] == won)
+            sets[won] += 1
+            set_scores.append((legs["home"], legs["away"]))
+            legs, set_rows, set_no = {"home": 0, "away": 0}, [], set_no + 1
+
+    if leg_rows or set_rows:
+        problems.append("timeline ends in the middle of a leg or set")
+    if (sets["home"], sets["away"]) != (status["home_score"], status["away_score"]):
+        problems.append(f"replay has sets {sets}, result is {status['home_score']}-{status['away_score']}")
+    if set_scores != [(p["home_score"], p["away_score"]) for p in status["period_scores"]]:
+        problems.append(f"set scores differ from the result: {set_scores}")
+    problems += check_statistics(match, rows)
+    return rows, problems
+
+
+def check_statistics(match, rows):
+    """Compare 3-dart average and 180s with the feed's published match statistics."""
+    problems = []
+    for c in match.get("statistics", {}).get("totals", {}).get("competitors", []):
+        stats, mine = c["statistics"], [r for r in rows if r["_side"] == c["qualifier"]]
+        points = sum(r["score"] for r in mine if not r["visit_bust"])
+        # The feed counts every visit as 3 darts unless it won the leg, so early
+        # busts and visits with an unrecorded dart still cost 3.
+        by_visit = {(r["set_no"], r["leg_no"], r["visit_no"]): r for r in mine}
+        darts = sum(
+            r["dart_in_visit"] if r["score"] == r["remaining"] and not r["visit_bust"] else 3
+            for r in by_visit.values()
+        )
+        average = 3 * points / darts if darts else 0
+        if "average_3_darts" in stats and abs(average - stats["average_3_darts"]) > 0.02:
+            problems.append(f"{c['name']}: average {average:.2f}, feed says {stats['average_3_darts']}")
+        visits = {}
+        for r in mine:
+            key = r["set_no"], r["leg_no"], r["visit_no"]
+            visits[key] = visits.get(key, 0) + r["score"]
+        maximums = sum(v == 180 for v in visits.values())
+        if "scores_180s" in stats and maximums != stats["scores_180s"]:
+            problems.append(f"{c['name']}: {maximums} 180s, feed says {stats['scores_180s']}")
+    return problems
+
+
+def main():
+    files = RAW.glob("*/sr_sport_event_*.json")
+    matches = [json.loads(f.read_text()) for f in files]
+    if not matches:
+        sys.exit(f"No match files in {RAW}; run fetch.py first")
+    matches.sort(key=lambda m: (m["sport_event"]["start_time"], m["sport_event"]["id"]))
+
+    total = flagged = 0
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OUT.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for match in matches:
+            rows, problems = replay(match)
+            writer.writerows(rows)
+            total += len(rows)
+            if problems:
+                flagged += 1
+                names = " v ".join(c["name"] for c in match["sport_event"]["competitors"])
+                print(f"CHECK {names} ({match['sport_event']['id']})")
+                for p in problems:
+                    print(f"  {p}")
+    tmp.replace(OUT)
+    print(f"{OUT}: {total} darts from {len(matches)} matches, {flagged} flagged")
+
+
+if __name__ == "__main__":
+    main()
