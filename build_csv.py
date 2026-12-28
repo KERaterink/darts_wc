@@ -10,6 +10,9 @@ Column notes:
   score                segment x multiplier, even if the visit was then bust
   is_bust              this dart bust the visit
   visit_bust           any dart in this visit bust, so none of its score counted
+  checkout_available   remaining can be finished on a double with the darts left
+                       in this visit, counting this one (170 yes, 169 no; 150
+                       yes on dart 1, no on dart 2)
   remaining, sets_*, legs_*   state before the dart, from the thrower's side
 """
 import csv
@@ -24,10 +27,17 @@ OUT = ROOT / "data" / "darts.csv"
 START = 501
 OTHER = {"home": "away", "away": "home"}
 
+DOUBLES = {2 * n for n in range(1, 21)} | {50}
+SCORES = {m * n for n in range(1, 21) for m in (1, 2, 3)} | {25, 50}
+# CHECKOUTS[n]: scores that can be finished on a double with at most n darts
+CHECKOUTS = {1: DOUBLES}
+for _n in (2, 3):
+    CHECKOUTS[_n] = CHECKOUTS[_n - 1] | {s + c for s in SCORES for c in CHECKOUTS[_n - 1]}
+
 COLUMNS = """match_id start_time round best_of_sets
 player_id player opponent threw_first_in_leg
 set_no leg_no visit_no dart_in_visit
-time segment multiplier score is_checkout_attempt is_bust visit_bust
+time segment multiplier score checkout_available is_checkout_attempt is_bust visit_bust
 remaining opponent_remaining sets_for sets_against legs_for legs_against
 won_leg won_set won_match""".split()
 
@@ -92,6 +102,7 @@ def replay(match):
                 "segment": segment,
                 "multiplier": multiplier,
                 "score": segment * multiplier,
+                "checkout_available": int(left[side] in CHECKOUTS.get(3 - len(visit), ())),
                 "is_checkout_attempt": int(e["is_checkout_attempt"]),
                 "is_bust": int(e["is_bust"]),
                 "remaining": left[side],
