@@ -6,6 +6,8 @@ Uses only files already on disk (no API requests). Each match is replayed from
 501 and checked against the feed's own scores; disagreements are printed.
 
 Column notes:
+  dart_in_leg          this player's recorded darts so far in the leg, counting
+                       this one; darts in bust visits count
   segment, multiplier  bullseye is 25 x 2, outer bull 25 x 1, no score 0 x 0
   score                segment x multiplier, even if the visit was then bust
   is_bust              this dart bust the visit
@@ -13,6 +15,11 @@ Column notes:
   checkout_available   remaining can be finished on a double with the darts left
                        in this visit, counting this one (170 yes, 169 no; 150
                        yes on dart 1, no on dart 2)
+  visit_incomplete     the feed logged fewer than 3 darts for this visit, with no
+                       bust or leg win to explain it, so its dart numbers and
+                       checkout_available may be wrong
+  added_by_hand        dart missing from the feed, added from MISSING_DARTS; its
+                       time is blank
   remaining, sets_*, legs_*   state before the dart, from the thrower's side
 """
 import csv
@@ -36,16 +43,40 @@ for _n in (2, 3):
 
 COLUMNS = """match_id start_time round best_of_sets
 player_id player opponent threw_first_in_leg
-set_no leg_no visit_no dart_in_visit
-time segment multiplier score checkout_available is_checkout_attempt is_bust visit_bust
+set_no leg_no visit_no dart_in_visit dart_in_leg
+time segment multiplier score checkout_available is_checkout_attempt is_bust visit_bust visit_incomplete added_by_hand
 remaining opponent_remaining sets_for sets_against legs_for legs_against
 won_leg won_set won_match""".split()
+
+# Darts the feed failed to log, confirmed on video: {id of the feed's next dart
+# event: (segment, multiplier) of the missing dart}
+MISSING_DARTS = {
+    # Dekker v Doets, set 3 leg 2, Dekker on 59: missed single 19 with his first dart
+    2560632240: (0, 0),
+    # Gawlas v Wattimena, set 2 leg 4, Wattimena on 98: second dart landed outside double 19
+    2560572190: (0, 0),
+}
+
+
+def add_missing_darts(timeline):
+    """Return the timeline with the MISSING_DARTS inserted."""
+    out = []
+    for e in timeline:
+        if e["type"] == "dart" and e["id"] in MISSING_DARTS:
+            segment, multiplier = MISSING_DARTS[e["id"]]
+            out.append({
+                "type": "dart", "time": "", "competitor": e["competitor"],
+                "dart_score": segment, "dart_score_multiplier": multiplier,
+                "is_checkout_attempt": False, "is_bust": False, "added_by_hand": True,
+            })
+        out.append(e)
+    return out
 
 
 def replay(match):
     """Return (rows, problems) for one match."""
     event, status = match["sport_event"], match["sport_event_status"]
-    timeline = match["timeline"]
+    timeline = add_missing_darts(match["timeline"])
     players = {c["qualifier"]: c for c in event["competitors"]}
     winner = next((s for s, c in players.items() if c["id"] == status.get("winner_id")), None)
     info = next((e for e in timeline if e["type"] == "match_info"), {})
@@ -55,7 +86,7 @@ def replay(match):
     set_no, set_scores = 1, []
     left = {"home": START, "away": START}
     set_rows, leg_rows, visit = [], [], []
-    visits = {"home": 0, "away": 0}
+    visits, thrown = {"home": 0, "away": 0}, {"home": 0, "away": 0}
     first = None
 
     def problem(e, text):
@@ -80,6 +111,7 @@ def replay(match):
                 end_visit()
             if not visit:
                 visits[side] += 1
+            thrown[side] += 1
             first = first or side
             segment, multiplier = e["dart_score"], e["dart_score_multiplier"]
             if segment == 50:
@@ -98,6 +130,7 @@ def replay(match):
                 "leg_no": sum(legs.values()) + 1,
                 "visit_no": visits[side],
                 "dart_in_visit": len(visit) + 1,
+                "dart_in_leg": thrown[side],
                 "time": e["time"],
                 "segment": segment,
                 "multiplier": multiplier,
@@ -105,6 +138,8 @@ def replay(match):
                 "checkout_available": int(left[side] in CHECKOUTS.get(3 - len(visit), ())),
                 "is_checkout_attempt": int(e["is_checkout_attempt"]),
                 "is_bust": int(e["is_bust"]),
+                "visit_incomplete": 0,
+                "added_by_hand": int(e.get("added_by_hand", False)),
                 "remaining": left[side],
                 "opponent_remaining": left[other],
                 "sets_for": sets[side],
@@ -120,6 +155,8 @@ def replay(match):
         elif kind == "score_change":
             if len(visit) != 3 and not any(r["is_bust"] for r in visit):
                 problem(e, f"visit has {len(visit)} darts")
+                for r in visit:
+                    r["visit_incomplete"] = 1
             end_visit()
             feed = {"home": e["home_score"], "away": e["away_score"]}
             if left != feed:
@@ -136,7 +173,7 @@ def replay(match):
             if legs != {"home": e["home_score"], "away": e["away_score"]}:
                 problem(e, f"replay has legs {legs}, feed has {e['home_score']}-{e['away_score']}")
             left = {"home": START, "away": START}
-            visits = {"home": 0, "away": 0}
+            visits, thrown = {"home": 0, "away": 0}, {"home": 0, "away": 0}
             leg_rows, first = [], None
         elif kind == "leg_score_change":  # a set was won
             won = e["competitor"]
