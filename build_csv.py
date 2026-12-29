@@ -22,6 +22,13 @@ Column notes:
                        checkout_available may be wrong
   added_by_hand        dart missing from the feed, added from MISSING_DARTS; its
                        time is blank
+  is_set_dart          this dart could win the set: remaining is a one-dart finish
+                       (any double or bull) and winning the leg wins the set
+  is_match_dart        the same for the match; match darts are also set darts
+  is_set_visit, is_match_visit
+                       the visit started with checkout_available and winning the
+                       leg wins the set / match; same value on the whole visit.
+                       All four mean possible, whatever the player aimed at
   remaining, sets_*, legs_*   state before the dart, from the thrower's side
 """
 import csv
@@ -54,6 +61,7 @@ COLUMNS = """match_id start_time round best_of_sets
 player_id player seed opponent opponent_seed threw_first_in_leg
 set_no leg_no visit_no dart_in_visit dart_in_leg
 time segment multiplier score checkout_available is_checkout_attempt is_bust visit_bust visit_incomplete added_by_hand
+is_set_dart is_match_dart is_set_visit is_match_visit
 remaining opponent_remaining sets_for sets_against legs_for legs_against
 won_leg won_set won_match""".split()
 
@@ -86,6 +94,16 @@ def load_seeds():
     """Return {player_id: seed}."""
     with SEEDS.open(newline="", encoding="utf-8") as f:
         return {row["player_id"]: int(row["seed"]) for row in csv.DictReader(f)}
+
+
+def leg_wins_set(legs_for, legs_against, deciding):
+    """Would winning the next leg win the set?
+
+    Sets are first to 3 legs. A deciding set must be won by 2 clear legs, up to
+    5-5, when one last leg settles it.
+    """
+    won = legs_for + 1
+    return won >= 3 and (not deciding or won - legs_against >= 2 or won == 6)
 
 
 def replay(match, seeds):
@@ -128,6 +146,13 @@ def replay(match, seeds):
                 visits[side] += 1
             thrown[side] += 1
             first = first or side
+            sets_to_win = info["best_of_sets"] // 2 + 1
+            deciding = sets["home"] == sets["away"] == sets_to_win - 1
+            for_set = leg_wins_set(legs[side], legs[other], deciding)
+            for_match = for_set and sets[side] == sets_to_win - 1
+            finish = left[side] in DOUBLES
+            # Judged on the first dart, then carried through the visit
+            visit_finish = visit[0]["checkout_available"] if visit else left[side] in CHECKOUTS[3]
             segment, multiplier = e["dart_score"], e["dart_score_multiplier"]
             if segment == 50:
                 segment, multiplier = 25, 2
@@ -157,6 +182,10 @@ def replay(match, seeds):
                 "is_bust": int(e["is_bust"]),
                 "visit_incomplete": 0,
                 "added_by_hand": int(e.get("added_by_hand", False)),
+                "is_set_dart": int(finish and for_set),
+                "is_match_dart": int(finish and for_match),
+                "is_set_visit": int(visit_finish and for_set),
+                "is_match_visit": int(visit_finish and for_match),
                 "remaining": left[side],
                 "opponent_remaining": left[other],
                 "sets_for": sets[side],
