@@ -6,6 +6,8 @@ Uses only files already on disk (no API requests). Each match is replayed from
 501 and checked against the feed's own scores; disagreements are printed.
 
 Column notes:
+  seed, opponent_seed  tournament seeds 1-32 from data/seeds.csv, which was entered
+                       from published draws (not in the feed); blank if unseeded
   dart_in_leg          this player's recorded darts so far in the leg, counting
                        this one; darts in bust visits count
   segment, multiplier  bullseye is 25 x 2, outer bull 25 x 1, no score 0 x 0
@@ -31,6 +33,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 RAW = Path(os.environ.get("DARTS_RAW_DIR", ROOT / "data" / "raw"))
 OUT = ROOT / "data" / "darts.csv"
+# Seeds for the 2026/27 PDC World Championship, collected 2026-12-29. These three
+# sources agree on all 32 (the PDC's own site was not checked), and Flashscore's
+# seeded first-round pairings match the draw in the feed:
+#   https://www.thestatszone.com/2026-27-pdc-world-darts-championship-seed-tracker-252562
+#   https://www.flashscore.co.uk/news/darts-pdc-world-championship-world-darts-championship-draw-littler-to-face-kist-in-first-round-at-ally-pally/ppQVxkLH/
+#   https://en.wikipedia.org/wiki/2027_PDC_World_Darts_Championship
+SEEDS = ROOT / "data" / "seeds.csv"
 START = 501
 OTHER = {"home": "away", "away": "home"}
 
@@ -42,7 +51,7 @@ for _n in (2, 3):
     CHECKOUTS[_n] = CHECKOUTS[_n - 1] | {s + c for s in SCORES for c in CHECKOUTS[_n - 1]}
 
 COLUMNS = """match_id start_time round best_of_sets
-player_id player opponent threw_first_in_leg
+player_id player seed opponent opponent_seed threw_first_in_leg
 set_no leg_no visit_no dart_in_visit dart_in_leg
 time segment multiplier score checkout_available is_checkout_attempt is_bust visit_bust visit_incomplete added_by_hand
 remaining opponent_remaining sets_for sets_against legs_for legs_against
@@ -73,7 +82,13 @@ def add_missing_darts(timeline):
     return out
 
 
-def replay(match):
+def load_seeds():
+    """Return {player_id: seed}."""
+    with SEEDS.open(newline="", encoding="utf-8") as f:
+        return {row["player_id"]: int(row["seed"]) for row in csv.DictReader(f)}
+
+
+def replay(match, seeds):
     """Return (rows, problems) for one match."""
     event, status = match["sport_event"], match["sport_event_status"]
     timeline = add_missing_darts(match["timeline"])
@@ -124,7 +139,9 @@ def replay(match):
                 "best_of_sets": info.get("best_of_sets", ""),
                 "player_id": players[side]["id"],
                 "player": players[side]["name"],
+                "seed": seeds.get(players[side]["id"], ""),
                 "opponent": players[other]["name"],
+                "opponent_seed": seeds.get(players[other]["id"], ""),
                 "threw_first_in_leg": int(side == first),
                 "set_no": set_no,
                 "leg_no": sum(legs.values()) + 1,
@@ -226,6 +243,7 @@ def main():
         sys.exit(f"No match files in {RAW}; run fetch.py first")
     matches.sort(key=lambda m: (m["sport_event"]["start_time"], m["sport_event"]["id"]))
 
+    seeds = load_seeds()
     total = flagged = 0
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".tmp")
@@ -233,7 +251,7 @@ def main():
         writer = csv.DictWriter(f, COLUMNS, extrasaction="ignore")
         writer.writeheader()
         for match in matches:
-            rows, problems = replay(match)
+            rows, problems = replay(match, seeds)
             writer.writerows(rows)
             total += len(rows)
             if problems:

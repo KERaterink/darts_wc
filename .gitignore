@@ -2,5 +2,6 @@
 data/*
 !data/darts.csv
 !data/checkout_success.csv
+!data/seeds.csv
 .venv/
 __pycache__/
